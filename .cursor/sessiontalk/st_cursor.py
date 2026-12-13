@@ -100,8 +100,9 @@ def on_prompt(ev, key):
     prompt = ev.get("prompt") if isinstance(ev.get("prompt"), str) else ""
     m = PROMPT_RE.match(prompt)
     if not m:
+        joined = _pending_connect(ev, key)
         S.user_prompt(ENGINE, key, prompt)
-        return {"continue": True}
+        return {"continue": True, "user_message": joined} if joined else {"continue": True}
     args = (m.group(1) or "").strip()
     words = args.split()
     try:
@@ -122,6 +123,46 @@ def on_prompt(ev, key):
         S.user_prompt(ENGINE, key, prompt)
         return {"continue": True, "user_message": line}
     return {"continue": False, "user_message": line}
+
+
+# ───────────── 한 줄 연결(install.sh <코드>) ─────────────
+# 설치 셸은 대화 번호를 모른다 → 코드를 보관 파일에 두고, 대화 번호를 아는 다음 훅(입력·턴 끝)이 꺼내 연결한다.
+# 〔실측 2026-12-13〕 같은 턴 안에서 새로 만든 훅은 그 턴의 stop 에는 돌지 않고 다음 입력부터 돈다.
+PENDING_MAX_AGE_S = 600      # 연결 코드 유효 10분(본체 CODE_TTL_S)과 같게 — 더 오래된 보관 코드는 버린다
+
+
+def _take_pending():
+    path = os.path.join(S.home(), "pending_connect.json")
+    try:
+        d = S.read_json(path, None)
+        os.unlink(path)
+    except OSError:
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("code"), str):
+        return None
+    if time.time() - float(d.get("ts") or 0) > PENDING_MAX_AGE_S:
+        return None
+    return d["code"]
+
+
+def _pending_connect(ev, key):
+    """보관 코드가 있고 이 대화가 아직 연결 전이면 연결한다. 반환: 결과 줄(코드 가림) 또는 None."""
+    sess = _session(key)
+    if sess is not None and sess.active():
+        return None
+    if not os.path.exists(os.path.join(S.home(), "pending_connect.json")):
+        return None
+    code = _take_pending()
+    if not code:
+        return None
+    roots = ev.get("workspace_roots")
+    cwd = roots[0] if isinstance(roots, list) and roots and isinstance(roots[0], str) else None
+    try:
+        res = S.run_command(ENGINE, key, code, cwd, capabilities={"idle_receive": False})
+        line = S.scrub(res.get("line") or "") or "세션톡: 처리했습니다"
+    except Exception:
+        line = "세션톡 연결에 실패했습니다."
+    return S._CODE_PAT.sub("[가림]", line)
 
 
 def on_response(ev, key):
@@ -148,6 +189,14 @@ def _confirm(sess, st, key, gen):
 def on_stop(ev, key):
     sess = _session(key)
     if sess is None or not sess.active():
+        joined = _pending_connect(ev, key)
+        try:
+            loops = int(ev.get("loop_count") or 0)
+        except (TypeError, ValueError):
+            loops = 0
+        if joined and loops < INJECT_CAP:
+            return {"followup_message": "[세션톡 연결 상태] %s\n사용자에게 이 세션톡 연결 상태를 한 줄로 알려 주세요. "
+                                        "다른 작업은 하지 마세요." % joined}
         return {}
     st = sess.state() or {}
     status = ev.get("status")
