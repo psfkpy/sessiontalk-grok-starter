@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""세션톡 · grok.com/build(클라우드) 어댑터 — Cursor식 `.cursor/hooks.json` 훅 진입점.
+
+    python3 .cursor/sessiontalk/st_cursor.py beforeSubmitPrompt | afterAgentResponse | stop      (훅 입력 JSON 은 stdin)
+
+〔실측 2026-12-13 · grok.com/build 클라우드 · 회장님 계정 탐침〕
+  · 저장소의 .cursor/hooks.json 훅이 같은 창에서 바로 돈다(새 작업 불필요).
+  · beforeSubmitPrompt: prompt(입력 전문) · conversation_id(= session_id) · model · transcript_path=None
+  · afterAgentResponse: text(답 전문) · conversation_id
+  · stop: status("completed") · loop_count · generation_id · transcript_path=None
+  · stop 출력 {"followup_message": 글} → 같은 대화에서 한 실행 더 돈다. 그 실행의 stop 은 loop_count=1,
+    generation_id = "stop-hook-followup:<대화>:<글을 넣은 실행의 generation_id>:<…>:1:run".
+    그 후속 실행에서는 beforeSubmitPrompt 가 돌지 않았다.
+  → 수신 확인 = 다음 stop 의 generation_id 가 «우리가 글을 넣은 실행 id» 로 정확히 이어질 때(공통 강한 증거 engine_followup).
+    답 = 그 실행의 afterAgentResponse text.
+상태·잠금·재시도·결속은 같은 폴더 stplugin.py(공통 부품 사본)가 한다. 어떤 실패도 세션을 막지 않는다.
+"""
+import json
+import os
+import re
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import stplugin as S  # noqa: E402
+
+ENGINE = "grok"          # 본체·공통 부품이 받는 엔진 이름은 claude·codex·grok 셋뿐 — 세션 키(bc-…)가 CLI 세션 키(uuid)와 달라 겹치지 않는다
+FOLLOWUP_PREFIX = "stop-hook-followup:"
+# 〔미확인〕 후속 글 연속 상한 — Cursor식 훅의 문서값을 아직 못 봤다. 넘으면 엔진이 무시할 수 있어 안전하게 작게 둔다.
+INJECT_CAP = 4
+PROMPT_RE = re.compile(r"^\s*/sessiontalk(?:[ \t]+([^\r\n]*?))?\s*$")
+KEEPALIVE_EVERY_S = 180      # 깨어 있기 타이머 간격(3분) — Claude 웹 실측 끊김(약 4~5분)보다 짧게. grok.com/build 의 멈춤 시점은 〔미실측〕
+KEEPALIVE_DEFAULT_H = 4.0
+KEEPALIVE_MAX_H = 24.0
+
+
+def _key(ev):
+    for k in ("conversation_id", "session_id"):
+        v = ev.get(k)
+        if isinstance(v, str) and S.KEY_RE.match(v):
+            return v
+    return None
+
+
+def _session(key):
+    try:
+        return S.Session(ENGINE, key)
+    except ValueError:
+        return None
+
+
+def _hm(ts):
+    return time.strftime("%H:%M UTC", time.gmtime(ts))
+
+
+# ───────────── 명령 ─────────────
+def keepalive_command(key, rest):
+    sess = _session(key)
+    if sess is None or not sess.active():
+        return {"ok": False, "line": "세션톡 깨어 있기: 먼저 /sessiontalk <연결 코드> 로 연결하세요"}
+    sub = rest[0].lower() if rest else ""
+    now = time.time()
+    if sub == "off" and len(rest) == 1:
+        sess.update(gw_ka_until=0, gw_ka_pending="off")
+        return {"ok": True, "pass": True,
+                "line": "세션톡 깨어 있기 끔 — 이 대화가 끝날 때 걸어 둔 타이머를 풀라고 알립니다"}
+    if sub == "on" and len(rest) <= 2:
+        try:
+            hours = float(rest[1]) if len(rest) == 2 else KEEPALIVE_DEFAULT_H
+        except ValueError:
+            hours = -1.0
+        if not 0 < hours <= KEEPALIVE_MAX_H:
+            return {"ok": False, "line": "세션톡 깨어 있기: 시간은 0보다 크고 %g 이하(예: /sessiontalk keepalive on 2)" % KEEPALIVE_MAX_H}
+        until = now + hours * 3600
+        sess.update(gw_ka_until=until, gw_ka_pending="on")
+        return {"ok": True, "pass": True,
+                "line": "세션톡 깨어 있기 켬(%s까지) — 이 대화가 끝날 때 %d분마다 «세션톡 확인» 타이머를 걸라고 알립니다(타이머마다 구독 사용량이 듭니다)"
+                        % (_hm(until), KEEPALIVE_EVERY_S // 60)}
+    if not rest:
+        until = float((sess.state() or {}).get("gw_ka_until") or 0)
+        return {"ok": True, "line": "세션톡 깨어 있기: " + ("켜짐(%s까지)" % _hm(until) if until > now else "꺼짐")}
+    return {"ok": False, "line": "사용법: /sessiontalk keepalive on [시간] | off"}
+
+
+def _keepalive_text(state):
+    """깨어 있기 요청이 걸려 있으면 그 지시문(후속 글로 넣는다)."""
+    pend = state.get("gw_ka_pending")
+    if pend == "on":
+        until = float(state.get("gw_ka_until") or 0)
+        return ("[세션톡 깨어 있기] 사용자가 /sessiontalk keepalive on 으로 켰습니다(%s까지). subscribe_timer 도구로 %d초마다 "
+                "«세션톡 확인» 이라는 후속을 걸어 주세요(종료 시각까지). 타이머로 깨어나면 «확인» 한 단어만 답하고 끝내세요. "
+                "그 밖의 일은 하지 마세요." % (_hm(until), KEEPALIVE_EVERY_S))
+    if pend == "off":
+        return "[세션톡 깨어 있기] 사용자가 껐습니다. 걸어 둔 «세션톡 확인» 타이머를 해제하고 «해제» 한 단어만 답하세요."
+    return None
+
+
+def on_prompt(ev, key):
+    prompt = ev.get("prompt") if isinstance(ev.get("prompt"), str) else ""
+    m = PROMPT_RE.match(prompt)
+    if not m:
+        S.user_prompt(ENGINE, key, prompt)
+        return {"continue": True}
+    args = (m.group(1) or "").strip()
+    words = args.split()
+    try:
+        if words and words[0].lower() == "keepalive":
+            res = keepalive_command(key, words[1:])
+        else:
+            cwd = None
+            roots = ev.get("workspace_roots")
+            if isinstance(roots, list) and roots and isinstance(roots[0], str):
+                cwd = roots[0]
+            res = S.run_command(ENGINE, key, args, cwd, capabilities={"idle_receive": False})
+        line = S.scrub(res.get("line") or "") or "세션톡: 처리했습니다"
+    except Exception:
+        res, line = {}, "세션톡 처리에 실패했습니다."
+    line = S._CODE_PAT.sub("[가림]", line)
+    if res.get("pass"):
+        # 깨어 있기 켬/끔은 모델이 타이머 도구를 써야 하므로 입력을 막지 않는다(코드 없는 명령이라 모델로 가도 안전).
+        S.user_prompt(ENGINE, key, prompt)
+        return {"continue": True, "user_message": line}
+    return {"continue": False, "user_message": line}
+
+
+def on_response(ev, key):
+    sess = _session(key)
+    if sess is None or not sess.active():
+        return {}
+    text = ev.get("text")
+    if isinstance(text, str) and text.strip():
+        sess.update(gw_last_text=text, gw_last_ts=time.time())
+    return {}
+
+
+def _confirm(sess, st, key, gen):
+    run, did = st.get("gw_inject_run"), st.get("gw_inject_did")
+    if not run or not did or not isinstance(gen, str):
+        return []
+    if not gen.startswith("%s%s:%s:" % (FOLLOWUP_PREFIX, key, run)):
+        return []
+    if any(d["delivery_id"] == did for d in S.open_deliveries(sess)):
+        return [(did, "engine_followup", gen)]
+    return []
+
+
+def on_stop(ev, key):
+    sess = _session(key)
+    if sess is None or not sess.active():
+        return {}
+    st = sess.state() or {}
+    status = ev.get("status")
+    gen = ev.get("generation_id") if isinstance(ev.get("generation_id"), str) else ""
+    try:
+        loops = int(ev.get("loop_count") or 0)
+    except (TypeError, ValueError):
+        loops = 0
+    done = status in (None, "", "completed")
+    answer = st.get("gw_last_text") if done else None
+    confirm = _confirm(sess, st, key, gen)
+    sess.update(gw_last_text=None)
+    res = S.turn_end(ENGINE, key, answer, confirm=confirm, via="stop",
+                     may_offer=done and loops < INJECT_CAP, turn_id=gen or None)
+    if res.get("inject"):
+        sess.update(gw_inject_run=gen, gw_inject_did=res.get("delivery_id"))
+        return {"followup_message": res["inject"]}
+    ka = _keepalive_text(sess.state() or {})
+    if ka and done and loops < INJECT_CAP:
+        sess.update(gw_ka_pending=None, gw_inject_run=None, gw_inject_did=None)
+        return {"followup_message": ka}
+    sess.update(gw_inject_run=None, gw_inject_did=None)
+    return {}
+
+
+HANDLERS = {"beforeSubmitPrompt": on_prompt, "afterAgentResponse": on_response, "stop": on_stop}
+
+
+def main(argv):
+    # 훅 이름: 인자(저장소 .cursor/hooks.json 판) 또는 입력의 hook_event_name(마켓플레이스 플러그인 판 — 인자 없는 한 스크립트).
+    name = argv[1] if len(argv) > 1 else ""
+    out = {"continue": True} if name == "beforeSubmitPrompt" else {}
+    try:
+        ev = json.loads(sys.stdin.read() or "{}")
+        if not name and isinstance(ev, dict) and isinstance(ev.get("hook_event_name"), str):
+            name = ev["hook_event_name"]
+        out = {"continue": True} if name == "beforeSubmitPrompt" else {}
+        if isinstance(ev, dict) and name in HANDLERS:
+            key = _key(ev)
+            if key:
+                out = HANDLERS[name](ev, key) or out
+    except Exception as exc:
+        try:
+            path = os.path.join(S.ensure_dir(S.home()), "hook_errors.log")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("%d grokweb %s %s\n" % (int(time.time()), name, type(exc).__name__))
+        except OSError:
+            pass
+    sys.stdout.write(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
