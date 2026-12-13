@@ -101,6 +101,14 @@ def on_prompt(ev, key):
     m = PROMPT_RE.match(prompt)
     if not m:
         joined = _pending_connect(ev, key)
+        sess = _session(key)
+        if sess is not None and sess.active() and "st:" in prompt and \
+                any(("st:" + d["delivery_id"]) in prompt for d in S.open_deliveries(sess)) and \
+                not any(S.input_matches(prompt, d["text"], ("",)) for d in S.open_deliveries(sess)):
+            # 우리가 넣은 글이 (다른 틀에 감싸여) 입력으로 다시 들어온 것 — 사용자 턴이 아니다. 사용자 턴으로 치면
+            # 결속 대상(turn_origin)이 «사용자» 로 바뀌어 그 글의 답이 버려진다(2026-12-13 실측 의심 경로). 확인은 턴 끝 표지로 한다.
+            sess.log("gw_prompt_injected", n=len(prompt))
+            return {"continue": True}
         S.user_prompt(ENGINE, key, prompt)
         return {"continue": True, "user_message": joined} if joined else {"continue": True}
     args = (m.group(1) or "").strip()
@@ -183,7 +191,8 @@ def on_response(ev, key):
     aw = st.get("gw_await")
     if isinstance(aw, dict) and time.time() - float(aw.get("ts") or 0) <= AWAIT_KEEP_S and aw.get("did"):
         # 턴 끝 훅이 먼저 끝난 경우 — 미뤄 둔 확인과 이 답을 함께 반영한다(그 delivery 의 답으로 결속·업로드)
-        sess.update(gw_await=None, gw_last_text=None, gw_last_ts=time.time())
+        sess.update(gw_await=None, gw_last_text=None, gw_last_ts=time.time(), turn_origin=aw["did"], turn_active=True)
+        sess.log("gw_late_answer")
         S.turn_end(ENGINE, key, text, confirm=[(aw["did"], "engine_followup", aw.get("gen"))], via="stop",
                    may_offer=False, turn_id=aw.get("gen") or None)
         return {}
@@ -235,6 +244,12 @@ def on_stop(ev, key):
                         gw_inject_run=None, gw_inject_did=None)
             S.turn_end(ENGINE, key, None, confirm=(), via="stop", may_offer=False, turn_id=gen or None)
             return {}
+    sess.log("gw_stop", loops=loops, answer=bool(answer), confirm=bool(confirm),
+             origin=str((sess.state() or {}).get("turn_origin"))[:16])
+    if confirm:
+        # 후속 실행 표지는 «이 실행이 그 글의 턴» 이라는 엔진의 직접 진술이다 — 사이에 다른 입력 훅이 결속 대상을 바꿨어도
+        # 이 턴의 답은 그 글의 답이다(〔실측 2026-12-13〕 확인은 됐는데 답 0건 · 끝난 뒤 turn_origin=user).
+        sess.update(turn_origin=confirm[0][0], turn_active=True)
     sess.update(gw_last_text=None, gw_await=None)
     res = S.turn_end(ENGINE, key, answer, confirm=confirm, via="stop",
                      may_offer=done and loops < INJECT_CAP, turn_id=gen or None)
