@@ -165,13 +165,29 @@ def _pending_connect(ev, key):
     return S._CODE_PAT.sub("[가림]", line)
 
 
+# 〔실측 2026-12-13 · 회장님 grok.com/build〕 받은 글 확인(engine_followup)까지 됐는데 답이 0건 — 답 직후 훅(afterAgentResponse)과
+# 턴 끝 훅(stop)이 거의 동시에 돌아, 턴 끝 훅이 답 글을 받기 전에 끝났다(상태에 답 직후 훅의 시각은 남아 있었다).
+# → 턴 끝에서 «확인됐는데 답 글이 아직 없으면» 잠깐 기다리고, 그래도 없으면 확인을 미뤄 두었다가 답 직후 훅이 오면 그때 결속·업로드한다.
+ANSWER_WAIT_S = 3.0          # 턴 끝 훅이 답 글을 기다리는 상한 — 훅 하나가 표준 라이브러리만 읽고 쓰는 데 걸리는 시간(1초 안팎)의 몇 배
+AWAIT_KEEP_S = 300.0         # 미뤄 둔 확인을 답 직후 훅이 이어받을 수 있는 시간(5분) — 넘으면 버린다(공통 부품이 다시 넣는다)
+
+
 def on_response(ev, key):
     sess = _session(key)
     if sess is None or not sess.active():
         return {}
     text = ev.get("text")
-    if isinstance(text, str) and text.strip():
-        sess.update(gw_last_text=text, gw_last_ts=time.time())
+    if not (isinstance(text, str) and text.strip()):
+        return {}
+    st = sess.state() or {}
+    aw = st.get("gw_await")
+    if isinstance(aw, dict) and time.time() - float(aw.get("ts") or 0) <= AWAIT_KEEP_S and aw.get("did"):
+        # 턴 끝 훅이 먼저 끝난 경우 — 미뤄 둔 확인과 이 답을 함께 반영한다(그 delivery 의 답으로 결속·업로드)
+        sess.update(gw_await=None, gw_last_text=None, gw_last_ts=time.time())
+        S.turn_end(ENGINE, key, text, confirm=[(aw["did"], "engine_followup", aw.get("gen"))], via="stop",
+                   may_offer=False, turn_id=aw.get("gen") or None)
+        return {}
+    sess.update(gw_last_text=text, gw_last_ts=time.time())
     return {}
 
 
@@ -208,7 +224,18 @@ def on_stop(ev, key):
     done = status in (None, "", "completed")
     answer = st.get("gw_last_text") if done else None
     confirm = _confirm(sess, st, key, gen)
-    sess.update(gw_last_text=None)
+    if confirm and done and not answer:
+        end = time.time() + ANSWER_WAIT_S
+        while time.time() < end and not answer:
+            time.sleep(0.2)
+            answer = (sess.state() or {}).get("gw_last_text")
+        if not answer:
+            # 답 글이 아직 안 왔다 — 확인을 미뤄 둔다(지금 확인하면 답 없이 결속이 닫혀 답을 잃는다).
+            sess.update(gw_await={"did": confirm[0][0], "gen": gen, "ts": time.time()},
+                        gw_inject_run=None, gw_inject_did=None)
+            S.turn_end(ENGINE, key, None, confirm=(), via="stop", may_offer=False, turn_id=gen or None)
+            return {}
+    sess.update(gw_last_text=None, gw_await=None)
     res = S.turn_end(ENGINE, key, answer, confirm=confirm, via="stop",
                      may_offer=done and loops < INJECT_CAP, turn_id=gen or None)
     if res.get("inject"):
