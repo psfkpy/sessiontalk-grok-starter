@@ -193,11 +193,20 @@ def on_response(ev, key):
         # 턴 끝 훅이 먼저 끝난 경우 — 미뤄 둔 확인과 이 답을 함께 반영한다(그 delivery 의 답으로 결속·업로드)
         sess.update(gw_await=None, gw_last_text=None, gw_last_ts=time.time(), turn_origin=aw["did"], turn_active=True)
         sess.log("gw_late_answer")
-        S.turn_end(ENGINE, key, text, confirm=[(aw["did"], "engine_followup", aw.get("gen"))], via="stop",
-                   may_offer=False, turn_id=aw.get("gen") or None)
+        S.turn_end(ENGINE, key, text, confirm=[(aw["did"], "engine_followup", _tid(aw.get("gen")))], via="stop",
+                   may_offer=False, turn_id=_tid(aw.get("gen")))
         return {}
     sess.update(gw_last_text=text, gw_last_ts=time.time())
     return {}
+
+
+def _tid(gen):
+    """엔진 턴 식별자 → 공통 부품에 넘길 짧은 지문. 〔실측 2026-12-13〕 후속 실행 generation_id 는 122자 —
+    공통 부품이 delivery 의 engine_turn 을 120자로 잘라 적어, 전체 길이로 비교하는 «같은 턴» 판정이 늘 실패했다(확인은 되는데 답 0건)."""
+    if not isinstance(gen, str) or not gen:
+        return None
+    import hashlib
+    return "gw-" + hashlib.sha256(gen.encode("utf-8")).hexdigest()[:32]
 
 
 def _confirm(sess, st, key, gen):
@@ -207,7 +216,7 @@ def _confirm(sess, st, key, gen):
     if not gen.startswith("%s%s:%s:" % (FOLLOWUP_PREFIX, key, run)):
         return []
     if any(d["delivery_id"] == did for d in S.open_deliveries(sess)):
-        return [(did, "engine_followup", gen)]
+        return [(did, "engine_followup", _tid(gen))]
     return []
 
 
@@ -242,7 +251,7 @@ def on_stop(ev, key):
             # 답 글이 아직 안 왔다 — 확인을 미뤄 둔다(지금 확인하면 답 없이 결속이 닫혀 답을 잃는다).
             sess.update(gw_await={"did": confirm[0][0], "gen": gen, "ts": time.time()},
                         gw_inject_run=None, gw_inject_did=None)
-            S.turn_end(ENGINE, key, None, confirm=(), via="stop", may_offer=False, turn_id=gen or None)
+            S.turn_end(ENGINE, key, None, confirm=(), via="stop", may_offer=False, turn_id=_tid(gen))
             return {}
     sess.log("gw_stop", loops=loops, answer=bool(answer), confirm=bool(confirm),
              origin=str((sess.state() or {}).get("turn_origin"))[:16])
@@ -252,7 +261,7 @@ def on_stop(ev, key):
         sess.update(turn_origin=confirm[0][0], turn_active=True)
     sess.update(gw_last_text=None, gw_await=None)
     res = S.turn_end(ENGINE, key, answer, confirm=confirm, via="stop",
-                     may_offer=done and loops < INJECT_CAP, turn_id=gen or None)
+                     may_offer=done and loops < INJECT_CAP, turn_id=_tid(gen))
     if res.get("inject"):
         sess.update(gw_inject_run=gen, gw_inject_did=res.get("delivery_id"))
         return {"followup_message": res["inject"]}
